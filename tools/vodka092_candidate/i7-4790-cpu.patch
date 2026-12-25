@@ -1,0 +1,323 @@
+diff --git a/apps/larp/src/subrender.rs b/apps/larp/src/subrender.rs
+index efc459d0d29fcdde084194f850a648fd5bbc62b1..e869db50f5f65b264f3f87d46774ba307138ba5b 100644
+--- a/apps/larp/src/subrender.rs
++++ b/apps/larp/src/subrender.rs
+@@ -330,8 +330,9 @@ mod tests {
+ 
+     #[test]
+     fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
+-        // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> 6 recording threads; 16T+ -> 8.
+-        assert_eq!(default_workers(8, 8), Some(6));
++        // <= 8T keeps the title's 5; 6C/12T and 6P+8E bound -> 6; 16T+ -> 8.
++        assert_eq!(default_workers(8, 8), None);
++        assert_eq!(default_workers(8, 4), None);
+         assert_eq!(default_workers(8, 12), Some(6));
+         assert_eq!(default_workers(8, 14), Some(7));
+         assert_eq!(default_workers(8, 16), Some(8));
+@@ -6785,7 +6786,10 @@ fn explicit_async(value: Option<&str>) -> bool {
+ /// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
+ /// switch remains unchanged unless the user explicitly asks for `5`.
+ fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
+-    if most <= BUILT {
++    // Eight logical processors or fewer (an i7-4790): a sixth recording thread
++    // only competes with the title's own threads. Keep the title's five;
++    // LARP_SUBRENDER_WORKERS=6 (the launcher's setting) asks for more.
++    if most <= BUILT || logical_frame_threads <= 8 {
+         return None;
+     }
+     Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 0d36faba819c591e68e981884f2cc25cec5e766c..0bc528d8aa75e5f66baeff038847c04ad0840b41 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -207,6 +207,14 @@ impl GraphicsState {
+             && self.depth_format != DXGI_FORMAT_UNKNOWN
+             && self.targets.NumRenderTargets > 0
+     }
++
++    /// Whether this pipeline writes depth and no color: a shadow map or a
++    /// depth prepass.
++    pub(crate) fn is_depth_only(&self) -> bool {
++        self.depth.DepthEnable.as_bool()
++            && self.depth_format != DXGI_FORMAT_UNKNOWN
++            && self.targets.NumRenderTargets == 0
++    }
+ }
+ 
+ /// Integer render target formats: D3D12 cannot blend into them.
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 5b989a8356a57ca9b983d5a7ac30d536ea81edf4..cb98fedd6220afe92fdaa56465c880743f3e6d2d 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -819,6 +819,16 @@ impl Pending {
+             .or_else(|| self.base.as_deref().and_then(|b| b.graphics.as_deref()))
+     }
+ 
++    /// Whether it only writes depth (a shadow or a depth prepass) and
++    /// nothing it draws is lasting ([`Self::lasting`]) or culls.
++    fn depth_only(&self) -> bool {
++        !self.lasting()
++            && !self.culls()
++            && self
++                .graphics_state()
++                .is_some_and(GraphicsState::is_depth_only)
++    }
++
+     /// Whether this pipeline is a non-lasting depth-tested world geometry,
+     /// depth-only/shadow, or quad-mask geometry pipeline that can compile
+     /// asynchronously without stalling the frame.
+@@ -1131,7 +1141,10 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
+     if (p.computes() && lazy_pipelines() && selective_compute()) || p.culls() {
+         wait_for(p, frame);
+     } else if p.slow.load(Ordering::Relaxed) {
+-        wait(p, frame);
++        // A shadow that already used its short wait holds no later frame.
++        if !(short_shadow_waits() && p.depth_only()) {
++            wait(p, frame);
++        }
+     } else if waits_for_all() {
+         // Non-lasting quad mask variants seamlessly fall back to their base
+         // pipeline (`draw::State::quad_pipeline`) while workers finish building
+@@ -1148,6 +1161,33 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
+     }
+ }
+ 
++/// How long a frame waits for one depth-only pipeline with
++/// [`short_shadow_waits`].
++const SHORT_SHADOW_WAIT: Duration = Duration::from_millis(100);
++
++/// `LARP_SHORT_SHADOW_WAIT`: `0` off, `1` on; unset, on with eight logical
++/// processors or fewer. There one compile can hold the frame for seconds, so
++/// a shadow's draws are dropped until a worker has made its pipeline. Off
++/// with `LARP_WAIT_PIPELINES=1`.
++fn short_shadow_waits_for(asked: Option<&str>, logical: usize) -> bool {
++    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
++        Some("0" | "off" | "false" | "no") => false,
++        Some("1" | "on" | "true" | "yes") => true,
++        _ => logical <= 8,
++    }
++}
++
++fn short_shadow_waits() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let logical = std::thread::available_parallelism().map_or(16, |n| n.get());
++        let asked = std::env::var("LARP_SHORT_SHADOW_WAIT").ok();
++        let on = !wait_all_graphics() && short_shadow_waits_for(asked.as_deref(), logical);
++        tracing::info!(on, logical, "pipelines: short waits for shadow pipelines (LARP_SHORT_SHADOW_WAIT)");
++        on
++    })
++}
++
+ /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
+ /// geometry and shadow PSOs (useful for deterministic benchmarks or debugging).
+ fn wait_all_graphics() -> bool {
+@@ -1287,7 +1327,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
+     }
+     let started = Instant::now();
+     let startup = recovering_preloads();
+-    let made_here_flag = (startup || !drivercache::adaptive() || drivercache::warm_mapped()) && claim(p);
++    // A compile on this thread cannot be cut short: leave it to a worker.
++    let short = !startup && p.depth_only() && short_shadow_waits();
++    let made_here_flag =
++        !short && (startup || !drivercache::adaptive() || drivercache::warm_mapped()) && claim(p);
+     if made_here_flag {
+         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
+         make_here(p);
+@@ -1296,7 +1339,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
+             bump(p);
+         }
+         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+-        wait_for_worker(p, frame, started, worker_wait_limit(p, startup));
++        let limit = if short { Some(SHORT_SHADOW_WAIT) } else { worker_wait_limit(p, startup) };
++        wait_for_worker(p, frame, started, limit);
+     }
+     let waited = started.elapsed();
+     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
+@@ -3419,6 +3463,9 @@ fn in_world_caps(logical: usize, asked: Option<usize>) -> (usize, usize) {
+     // Explicit worker counts keep their existing limits.
+     let requested = if asked.is_none() {
+         background + 1
++    } else if logical <= 8 {
++        // On a small CPU an explicit count is the whole count.
++        background
+     } else {
+         (logical / 3).clamp(2, 3).max(background)
+     };
+@@ -4475,6 +4522,14 @@ fn say_drained() {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn small_cpus_get_exactly_the_in_world_workers_asked_for() {
++        assert_eq!(in_world_caps(8, None), (1, 2));
++        assert_eq!(in_world_caps(8, Some(1)), (1, 1));
++        assert_eq!(in_world_caps(8, Some(2)), (2, 2));
++        assert_eq!(in_world_caps(12, Some(1)), (1, 3));
++    }
++
+     #[test]
+     fn startup_hold_covers_the_clamp_with_trim_disabled_or_warm_skipped_or_completed() {
+         use std::cell::Cell;
+@@ -4631,6 +4686,17 @@ mod tests {
+         assert!(compute.slow.load(Ordering::Relaxed));
+     }
+ 
++    #[test]
++    fn short_shadow_waits_default_to_small_cpus() {
++        assert!(short_shadow_waits_for(None, 4) && short_shadow_waits_for(None, 8));
++        assert!(!short_shadow_waits_for(None, 12));
++        assert!(!short_shadow_waits_for(Some("0"), 8));
++        assert!(short_shadow_waits_for(Some("1"), 32));
++        // Nothing without a depth-only graphics state is ever cut short.
++        assert!(!Pending::new(vec![test_shader("compute", "0123456789abcdef")], None).depth_only());
++        assert!(!Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None).depth_only());
++    }
++
+     #[test]
+     fn cull_wait_is_unbounded_in_world() {
+         for stage in ["pixel", "compute"] {
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 95870a9f6b7e9c9488afce6f2bc444ccba8c2245..eb226a7a27999a3b53d5427449f5102b9e6b543a 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -217,6 +217,8 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_CUT_PSO_PRELOAD",
+     "LARP_WARM_SIBLINGS",
+     "LARP_IN_WORLD_PIPELINE_WORKERS",
++    "LARP_SLEEP_BACKOFF",
++    "LARP_SHORT_SHADOW_WAIT",
+     "LARP_HITCH_MS",
+     "LARP_SNAPSHOT_WIPE",
+     "LARP_SNAPSHOT_SCATTER",
+diff --git a/crates/larp-hle/src/modules/waits.rs b/crates/larp-hle/src/modules/waits.rs
+index e7d3b0f7f809de07a6246f6acf2680a4c0603fb3..cc131a9c5421d66c77803586cf35cb004e948c3b 100644
+--- a/crates/larp-hle/src/modules/waits.rs
++++ b/crates/larp-hle/src/modules/waits.rs
+@@ -12,7 +12,9 @@
+ 
+ use std::cell::Cell;
+ use std::marker::PhantomData;
++use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
++use std::time::{Duration, Instant};
+ 
+ use super::apu::workers;
+ use crate::{HleModule, hle_export, runtime};
+@@ -83,6 +85,75 @@ fn skip_task_yield(ms: u32, place: usize) -> bool {
+     true
+ }
+ 
++/// Passes of one `Sleep(0)` loop before it sleeps for real.
++const BACKOFF_PASSES: u32 = 256;
++/// Passes this close together are one loop.
++const BACKOFF_GAP: Duration = Duration::from_micros(100);
++
++/// A thread's run of `Sleep(0)` calls from one place.
++#[derive(Clone, Copy, Default)]
++struct Polling {
++    place: usize,
++    passes: u32,
++    returned: Option<Instant>,
++}
++
++impl Polling {
++    /// Counts a pass; true when this one is to sleep for a millisecond.
++    fn pass(&mut self, place: usize, now: Instant) -> bool {
++        let same = self.place == place
++            && self.returned.is_some_and(|r| now.saturating_duration_since(r) < BACKOFF_GAP);
++        self.passes = if same { self.passes.saturating_add(1) } else { 1 };
++        self.place = place;
++        self.passes > BACKOFF_PASSES
++    }
++}
++
++thread_local! {
++    static POLLING: Cell<Polling> = const { Cell::new(Polling { place: 0, passes: 0, returned: None }) };
++}
++
++/// `LARP_SLEEP_BACKOFF`: `0` off, `1` on; unset, on with eight logical
++/// processors or fewer.
++fn backoff_for(asked: Option<&str>, logical: usize) -> bool {
++    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
++        Some("0" | "off" | "false" | "no") => false,
++        Some("1" | "on" | "true" | "yes") => true,
++        _ => logical <= 8,
++    }
++}
++
++fn backoff() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let logical = std::thread::available_parallelism().map_or(16, |n| n.get());
++        let on = backoff_for(std::env::var("LARP_SLEEP_BACKOFF").ok().as_deref(), logical);
++        tracing::info!(on, logical, "waits: long Sleep(0) loops back off (LARP_SLEEP_BACKOFF)");
++        on
++    })
++}
++
++/// The milliseconds to sleep for the title's `Sleep(ms)` at `place`: one in
++/// place of zero once a thread has polled there for [`BACKOFF_PASSES`].
++fn backed_off(ms: u32, place: usize) -> u32 {
++    if ms != 0 || place == 0 || !backoff() || IN_RECORDING_TASK.get() {
++        return ms;
++    }
++    let mut polling = POLLING.get();
++    let long = polling.pass(place, Instant::now());
++    POLLING.set(polling);
++    u32::from(long)
++}
++
++/// Notes when a `Sleep(0)` that was counted returned.
++fn polled(asked: u32) {
++    if asked == 0 && backoff() {
++        let mut polling = POLLING.get();
++        polling.returned = Some(Instant::now());
++        POLLING.set(polling);
++    }
++}
++
+ /// `Sleep(ms)`: the return address is the place, and it is on the stack
+ /// only here, before any frame of ours.
+ #[unsafe(naked)]
+@@ -107,6 +178,8 @@ extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
+     if skip_task_yield(ms, place) {
+         return;
+     }
++    let asked = ms;
++    let ms = backed_off(ms, place);
+     // SAFETY: plain wait.
+     let sleep = || unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+     larp_gpu::framewaits::title_sleep(place, ms, || {
+@@ -116,6 +189,7 @@ extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
+             sleep();
+         }
+     });
++    polled(asked);
+ }
+ 
+ pub(crate) fn module() -> HleModule {
+@@ -136,6 +210,23 @@ mod tests {
+ 
+     const AT: usize = 0x0098_6B03;
+ 
++    #[test]
++    fn only_a_long_tight_loop_at_one_place_backs_off() {
++        let mut p = Polling::default();
++        let t = Instant::now();
++        for _ in 0..BACKOFF_PASSES {
++            assert!(!p.pass(AT, t));
++            p.returned = Some(t);
++        }
++        assert!(p.pass(AT, t));
++        assert!(!p.pass(AT + 4, t), "another place starts over");
++        p.passes = BACKOFF_PASSES;
++        p.returned = Some(t);
++        assert!(!p.pass(AT + 4, t + BACKOFF_GAP), "a gap starts over");
++        assert!(backoff_for(None, 8) && !backoff_for(None, 12));
++        assert!(!backoff_for(Some("0"), 8) && backoff_for(Some("1"), 32));
++    }
++
+     #[test]
+     fn only_the_armed_zero_sleep_inside_a_recording_task_is_a_task_yield() {
+         assert!(is_task_yield(0, AT, AT, true));
