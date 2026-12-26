@@ -4,7 +4,7 @@
   <img src="https://img.shields.io/badge/TYPE-Fork-17b8a6?style=for-the-badge" alt="TYPE Fork" />
   <img src="https://img.shields.io/badge/BASE-Vodka-64748b?style=for-the-badge" alt="BASE Vodka" />
   <img src="https://img.shields.io/badge/API-D3D12-2563eb?style=for-the-badge" alt="API D3D12" />
-  <img src="https://img.shields.io/badge/TARGET-Legacy%20GPUs-22c55e?style=for-the-badge" alt="TARGET Legacy GPUs" />
+  <img src="https://img.shields.io/badge/TARGET-Legacy%20GPUs-22c55e?style=for-the-badge" alt="TARGET Legacy CPUs" />
 </p>
 
 Vodka Legacy is an independent compatibility fork of Vodka and LARP for older Direct3D 12 GPUs without native mesh shaders, hardware ray tracing or barycentrics support. Legacy **v0.9.2-a** is based on the last available upstream Vodka **0.9.2** source. Upstream has not published a newer version at the time of this release; Legacy maintenance continues independently.
