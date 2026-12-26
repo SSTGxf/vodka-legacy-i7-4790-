@@ -1,0 +1,84 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index f408671bf9dcb7c02ac93bbaddaf749e35a46ec0..7ef8cbd5b4fbef078a1422a73e3fdc73fae443d5 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -24079,6 +24079,8 @@ struct Meter {
+     card_copies: u64,
+     card_barriers: u64,
+     logged: std::time::Instant,
++    /// Frames since the last logged report, for counters drained only there.
++    logged_frames: u32,
+     /// When the frame before was presented, and the times between
+     /// presents since the last logged line, in microseconds
+     /// ([`Meter::intervals_line`]).
+@@ -24112,6 +24114,7 @@ impl Meter {
+             card_copies: inline_card_copies(),
+             card_barriers: inline_card_barriers(),
+             logged: now,
++            logged_frames: 0,
+             presented: None,
+             intervals: Vec::new(),
+             gate: Default::default(),
+@@ -24297,6 +24300,7 @@ impl Meter {
+         let card_copies = interval_card_copies as f64 / frames;
+         let card_barriers = interval_card_barriers as f64 / frames;
+         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
++        self.logged_frames = self.logged_frames.saturating_add(interval_frames);
+         (self.card_copies, self.card_barriers) = (card_copies_now, card_barriers_now);
+         // Of a frame, ms preparing submissions and ms waiting for the GPU.
+         let [cpu, gpu] = [0, 1].map(|i| {
+@@ -24497,6 +24501,9 @@ impl Meter {
+         let drops = crate::pipeline::take_drops();
+         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+             self.logged = std::time::Instant::now();
++            // The counters above cover the last second; these cover every
++            // frame since the last report.
++            let logged_frames = f64::from(std::mem::take(&mut self.logged_frames));
+             self.intervals_line();
+             crate::benchmark::report_presents();
+             crate::submitahead::line(frames);
+@@ -24611,8 +24618,8 @@ impl Meter {
+             );
+             crate::cardzones::report();
+             crate::descriptor::demand::report(frames);
+-            crate::mesh_emu::report(frames);
+-            crate::barriers::legacy::report(frames);
++            crate::mesh_emu::report(logged_frames);
++            crate::barriers::legacy::report(logged_frames);
+             if let Some(report) = ON_EVERY_REPORT.get() {
+                 report();
+             }
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+index c4d0dbb9ed4787e414b884bd917f4131de805636..d82a6635b2ae7deb24785816ae040341dfb1898f 100644
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -3198,6 +3198,11 @@ fn cap_16t() -> bool {
+ fn threads_for(logical: usize, physical: usize, explicit: Option<usize>, cap_16t: bool) -> usize {
+     if let Some(n) = explicit.filter(|&n| n != 0) {
+         n.min(MOST_THREADS)
++    } else if logical == 8 && physical == 4 {
++        // Two translators were the frame's longest wait here.
++        // On an i7-4790 the submission's wait fell from about 55 to 47 ms
++        // with a third.
++        3
+     } else if logical <= 6 || (1..=4).contains(&physical) {
+         2
+     } else if logical <= 8 {
+@@ -5943,7 +5948,7 @@ mod scheduler_tests {
+             (8, 8, 16, 12, false, 12, 6, 4, 5),
+             (12, 6, 8, 20, false, 20, 8, 7, 8),
+             (16, 8, 8, 24, false, 24, 8, 7, 8),
+-            (8, 4, 0, 8, false, 8, 2, 1, 2),
++            (8, 4, 0, 8, false, 8, 3, 2, 3),
+             (12, 6, 0, 12, false, 12, 6, 4, 5),
+             (16, 8, 0, 16, false, 16, 8, 6, 7),
+             (8, 8, 0, 16, false, 8, 3, 2, 3),
+@@ -5961,7 +5966,7 @@ mod scheduler_tests {
+     #[test]
+     fn frame_pool_sizing_honours_physical_cores_and_overrides() {
+         for (logical, physical, expected, capped) in [
+-            (6, 6, 2, 2), (8, 4, 2, 2), (8, 8, 3, 3), (10, 5, 5, 5), (12, 6, 6, 6),
++            (4, 4, 2, 2), (6, 6, 2, 2), (8, 4, 3, 3), (8, 8, 3, 3), (10, 5, 5, 5), (12, 6, 6, 6),
+             (14, 7, 7, 6), (15, 0, 7, 6), (16, 8, 8, 6), (16, 4, 2, 2), (17, 0, 8, 8),
+             (24, 12, 8, 8), (32, 16, 8, 8),
+         ] {

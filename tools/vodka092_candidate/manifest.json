@@ -3,7 +3,7 @@
   "upstream_tree": "f298391192a514a1f11ae6a69754fc774bd2d2e1",
   "previous_legacy_tree": "3ec96f22c9cd5a36cf7ef46d810ba8e80e87e78f",
   "composite_tree": "c2771b415c2caa37f93eb91fd61f1e9cae3211e6",
-  "source_tree": "788669b2dc91ff981459b584c2da48690764643b",
+  "source_tree": "a99e3d4c3150b6486ac9a3f800cf93c656beeddb",
   "overlay_sha256": "12544aea7f655f6275cbeb43bd6f0dc24921d2be5f392efe9a0864956c21181c",
   "uncompressed_sha256": "8c42606e4a0e7fd97db903914c4a2d73bed21c91eb654d3b8866f75d8fbeb1e8",
   "parts": 13,
@@ -460,6 +460,11 @@
       "name": "i7-4790-cpu.patch",
       "sha256": "9a232d087cc4f06cd59b32f61e722c90b32e2873562b00c7135cf4de5ffd50a8",
       "source_tree": "788669b2dc91ff981459b584c2da48690764643b"
+    },
+    {
+      "name": "i7-4790-translators.patch",
+      "sha256": "26fa9e48dcfb6697edbe3031528f33174d14546484084b3e3457a510574b3c57",
+      "source_tree": "a99e3d4c3150b6486ac9a3f800cf93c656beeddb"
     }
   ],
   "compact_experiment": true
